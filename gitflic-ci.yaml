@@ -20,9 +20,8 @@ build:
   tags:
     - practices
   script:
-    - mkdir -p target
-    - echo "$CI_COMMIT_SHA" > target/commit-sha.txt
     - mvn -B clean verify
+    - echo "$CI_COMMIT_SHA" > target/commit-sha.txt
     - sha256sum target/course-management-*.jar > target/jar-sha256.txt
   artifacts:
     when: always
