@@ -9,14 +9,10 @@ variables:
   MAVEN_OPTS: "-Dmaven.repo.local=.m2/repository"
 
 cache:
-  key: "$CI_COMMIT_REF_NAME"
+  key:
+    - maven
   paths:
     - .m2/repository/
-
-workflow:
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-    - if: $CI_COMMIT_BRANCH == "main"
 
 build:
   stage: build
