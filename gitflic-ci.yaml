@@ -24,7 +24,7 @@ build:
     - mvn -B clean verify
     - sha256sum target/course-management-*.jar > target/jar-sha256.txt
   artifacts:
-    when: ALWAYS
+    when: always
     expire_in: 1 month
     paths:
       - target/course-management-*.jar
