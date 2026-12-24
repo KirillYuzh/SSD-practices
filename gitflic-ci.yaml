@@ -24,7 +24,7 @@ build:
     - echo "$CI_COMMIT_SHA" > target/commit-sha.txt
     - sha256sum target/course-management-*.jar > target/jar-sha256.txt
   artifacts:
-    when: always
+    when: ALWAYS
     expire_in: 1 month
     paths:
       - target/course-management-*.jar
