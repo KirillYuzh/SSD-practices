@@ -1,0 +1,36 @@
+rules:
+  - id: mtuci.java.xxe.saxreader
+    languages: [java]
+    severity: ERROR
+    message: "dom4j SAXReader парсит внешний XML без отключения DTD/внешних сущностей (XXE)"
+    metadata:
+      category: security
+      cwe: ["CWE-611: Improper Restriction of XML External Entity Reference"]
+    patterns:
+      - pattern: |
+          SAXReader $READER = new SAXReader();
+          ...
+          $READER.read($XML);
+      - pattern-not: |
+          SAXReader $READER = new SAXReader();
+          $READER.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+          ...
+          $READER.read($XML);
+
+  - id: mtuci.java.ssrf.resttemplate
+    languages: [java]
+    severity: ERROR
+    message: "RestTemplate выполняет запрос по URL из внешних данных (SSRF)"
+    metadata:
+      category: security
+      cwe: ["CWE-918: Server-Side Request Forgery (SSRF)"]
+    patterns:
+      - pattern-either:
+          - pattern: $RT.getForObject($URL, ...)
+          - pattern: $RT.postForObject($URL, ...)
+          - pattern: $RT.exchange($URL, ...)
+          - pattern: $RT.getForEntity($URL, ...)
+      - metavariable-pattern:
+          metavariable: $URL
+          patterns:
+            - pattern-not: UrlSafety.requirePublicHttpsUrl(...)

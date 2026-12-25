@@ -3,20 +3,39 @@ image:
   pull_policy: if-not-present
 
 stages:
+  - secrets
   - build
+  - sast
 
 variables:
   MAVEN_OPTS: "-Dmaven.repo.local=.m2/repository"
-  ARTIFACT_DOWNLOAD_STRATEGY: "none"
+  GIT_DEPTH: "0"
 
-cache:
-  key:
-    - maven
-  paths:
-    - .m2/repository/
+secrets:
+  stage: secrets
+  image:
+    name: zricethezav/gitleaks:v8.30.1
+    pull_policy: if-not-present
+  tags:
+    - practices
+  script:
+    - |
+      mkdir -p reports
+      rc=0
+      gitleaks dir --config .gitleaks.toml --redact --report-format json --report-path reports/gitleaks-dir.json . 2> reports/gitleaks-dir.log || rc=1
+      gitleaks git --config .gitleaks.toml --redact --report-format json --report-path reports/gitleaks-history.json --log-opts=HEAD . 2> reports/gitleaks-history.log || rc=1
+      printf 'commit=%s\ntool=gitleaks 8.30.1\n' "$CI_COMMIT_SHA" > reports/gitleaks-meta.txt
+      exit $rc
+  artifacts:
+    when: ALWAYS
+    expire_in: 1 month
+    paths:
+      - reports/
 
 build:
   stage: build
+  needs:
+    - secrets
   tags:
     - practices
   script:
@@ -34,3 +53,33 @@ build:
     reports:
       junit:
         - target/surefire-reports/TEST-*.xml
+
+sast:
+  stage: sast
+  needs:
+    - build
+  image:
+    name: semgrep/semgrep:1.190.0
+    pull_policy: if-not-present
+  tags:
+    - practices
+  script:
+    - |
+      mkdir -p reports
+      semgrep scan --no-rewrite-rule-ids --config .semgrep/java.yml --config .semgrep/project.yml --json --metrics=off --output reports/semgrep.json src 2> reports/semgrep.log
+      rc=$?
+      printf 'commit=%s\ntool=semgrep 1.190.0\nsemgrep_exit=%s\n' "$CI_COMMIT_SHA" "$rc" > reports/sast-meta.txt
+      if [ "$rc" -ne 0 ]; then
+        echo "SAST technical failure (exit $rc)"
+        exit 1
+      fi
+      if [ ! -s reports/semgrep.json ]; then
+        echo "SAST report missing"
+        exit 1
+      fi
+      python3 -c "import json,sys; d=json.load(open('reports/semgrep.json')); errs=d.get('errors') or []; blocking=[r for r in d.get('results',[]) if r.get('extra',{}).get('severity')=='ERROR']; print('SAST errors:', len(errs), 'blocking:', len(blocking)); sys.exit(1 if errs or blocking else 0)"
+  artifacts:
+    when: ALWAYS
+    expire_in: 1 month
+    paths:
+      - reports/
