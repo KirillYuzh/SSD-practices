@@ -41,3 +41,7 @@ application-local.*
 *.key
 *.p12
 *.jks
+
+### Security reports and local caches ###
+reports/
+.odc-data/

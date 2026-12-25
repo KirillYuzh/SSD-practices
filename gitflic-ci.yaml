@@ -6,6 +6,8 @@ stages:
   - secrets
   - build
   - sast
+  - sca
+  - sbom
 
 variables:
   MAVEN_OPTS: "-Dmaven.repo.local=.m2/repository"
@@ -78,6 +80,65 @@ sast:
         exit 1
       fi
       python3 -c "import json,sys; d=json.load(open('reports/semgrep.json')); errs=d.get('errors') or []; blocking=[r for r in d.get('results',[]) if r.get('extra',{}).get('severity')=='ERROR']; print('SAST errors:', len(errs), 'blocking:', len(blocking)); sys.exit(1 if errs or blocking else 0)"
+  artifacts:
+    when: ALWAYS
+    expire_in: 1 month
+    paths:
+      - reports/
+
+sca:
+  stage: sca
+  needs:
+    - build
+  tags:
+    - practices
+  cache:
+    key:
+      - odc-data
+    paths:
+      - .odc-data/
+  script:
+    - |
+      mkdir -p reports
+      mvn -B dependency:tree -DoutputFile=reports/dependency-tree.txt
+      rc=0
+      mvn -B org.owasp:dependency-check-maven:13.1.0:check > reports/dependency-check.log 2>&1 || rc=$?
+      printf 'commit=%s\ntool=dependency-check-maven 13.1.0\nsca_exit=%s\n' "$CI_COMMIT_SHA" "$rc" > reports/sca-meta.txt
+      if [ ! -s reports/dependency-check-report.json ]; then
+        echo "SCA technical failure: report missing (exit $rc)"
+        exit 1
+      fi
+      perl -MJSON::PP -e 'local $/; open my $fh, "<", $ARGV[0] or die; $d = decode_json(<$fh>); print "engine $d->{scanInfo}{engineVersion}\n"; print "$_->{name}: $_->{timestamp}\n" for @{$d->{scanInfo}{dataSource} || []}; $b = 0; for $x (@{$d->{dependencies} || []}) { for $v (@{$x->{vulnerabilities} || []}) { $b++ if !$v->{isSuppressed} && ($v->{severity} eq "HIGH" || $v->{severity} eq "CRITICAL") } } print "blocking_high_critical $b\n";' reports/dependency-check-report.json > reports/sca-db-info.txt
+      cat reports/sca-db-info.txt
+      if [ "$rc" -ne 0 ]; then
+        echo "SCA blocked: High/Critical findings or errors (exit $rc)"
+        exit 1
+      fi
+  artifacts:
+    when: ALWAYS
+    expire_in: 1 month
+    paths:
+      - reports/
+
+sbom:
+  stage: sbom
+  needs:
+    - build
+  tags:
+    - practices
+  script:
+    - |
+      mkdir -p reports
+      mvn -B org.cyclonedx:cyclonedx-maven-plugin:2.9.3:makeAggregateBom -DoutputFormat=json -DoutputName=bom -DoutputDirectory=reports -DincludeTestScope=true
+      if [ ! -s reports/bom.json ]; then
+        echo "SBOM technical failure: bom.json missing"
+        exit 1
+      fi
+      version=$(perl -MJSON::PP -e 'local $/; open my $fh, "<", $ARGV[0] or die; $d = decode_json(<$fh>); print $d->{metadata}{component}{version};' reports/bom.json)
+      printf 'commit=%s\nversion=%s\ntool=cyclonedx-maven-plugin 2.9.3\n' "$CI_COMMIT_SHA" "$version" > reports/sbom-meta.txt
+      sha256sum reports/bom.json > reports/bom.json.sha256
+      perl -MJSON::PP -e 'local $/; open my $fh, "<", $ARGV[0] or die; $d = decode_json(<$fh>); print "bomFormat $d->{bomFormat}\nspecVersion $d->{specVersion}\ncomponents ", scalar(@{$d->{components} || []}), "\n";' reports/bom.json > reports/bom-validation.txt
+      cat reports/sbom-meta.txt reports/bom.json.sha256 reports/bom-validation.txt
   artifacts:
     when: ALWAYS
     expire_in: 1 month
