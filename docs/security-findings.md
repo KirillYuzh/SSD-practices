@@ -207,3 +207,97 @@ Log4j `2.24.3 → 2.25.6`, Jackson `2.19.2 → 2.21.4`, Thymeleaf `3.1.3 → 3.1
   `eab4f71d7bcc677a4c040d3278c6b406d97b31667dc23041dcd073da227d3c3c`) и
   `bom-validation.txt`.
 
+
+## Лабораторная работа 4 — Docker-образ, проверка и публикация
+
+Инструменты: Docker 27.4.0, Trivy **0.77.0** (`aquasec/trivy:0.77.0`), база `UpdatedAt`
+`2026-12-25T13:08:08Z` (следующее обновление `2026-12-26T13:08:08Z`,
+`../evidence/lab4/after/trivy-db-metadata.json`). Проверяются отдельно конфигурация
+Dockerfile (`trivy config`) и образ (`trivy image --input`), порог — HIGH/CRITICAL.
+Источник уровней Trivy/AVD-чек и GHSA Maven; OWASP Dependency-Check использует NVD.
+Поэтому набор находок Trivy и SCA различается (см. ниже про Jackson) — оба инструмента
+сохранены в конвейере.
+
+Сборка и запуск (коммит `f237ae9`): базовый JRE зафиксирован по версии и digest
+`eclipse-temurin:21.0.13.1_2-jre-jammy@sha256:c49679030e6d840bd2ec87f6f0fe4bef44f788db4b80128c2b09f71563aa1a7f`,
+рабочая директория `/app`, пользователь `10001:10001` (не root), команда
+`java -jar /app/app.jar`, метки `org.opencontainers.image.revision/version`.
+SHA256 JAR вне образа и внутри совпадает:
+`9437a596dc62cca165b014b05b033eed9a5739ef5aadee5e1101679f69d8cef7`.
+Smoke-тест: `GET /actuator/health` → 200 `{"status":"UP"}`, `/login` → 200, `/` → 200;
+в контейнере `uid=10001(app)`, процесс Java от имени `app`
+(`../evidence/lab4/after/run-check.txt`, `inspect.txt`).
+
+### Dockerfile: конфигурация
+
+| ID | Уровень, источник | Место / контроль | Решение | Статус |
+| --- | --- | --- | --- | --- |
+| DS-0002 | HIGH, Trivy 0.77.0 (AVD-DS) | контрольный `control/Dockerfile.insecure` (исходный `FROM eclipse-temurin:21-jdk`, без `USER`) | в рабочем Dockerfile задан `USER 10001:10001` и отдельный пользователь `app`; контрольный скан `config_exit=1` (`../evidence/lab4/control/trivy-config.json`) | исправлена (коммит `01becc1`) |
+| DS-0026 | LOW, Trivy 0.77.0 (AVD-DS) | `Dockerfile`: нет `HEALTHCHECK` | не блокирует (порог HIGH/CRITICAL); healthcheck выполняется smoke-тестом через `/actuator/health`; в JRE-образе нет curl/wget, добавлять пакеты ради LOW-правила не стали | принятый риск (низкий уровень) |
+
+Рабочий Dockerfile после исправления: `trivy config --severity HIGH,CRITICAL --exit-code 1` →
+exit 0 (`../evidence/lab4/after/trivy-config.json`); полный скан сохраняет только LOW DS-0026
+(`../evidence/lab4/after/trivy-config-all.json`).
+
+### Базовая ОС (исходный образ, коммит `01becc1`, JAR от `e71dd1a`)
+
+| CVE | Компонент:версия | Уровень, источник | Исправлено в | Решение / статус |
+| --- | --- | --- | --- | --- |
+| CVE-2026-109518 | `apt:2.4.14`, `libapt-pkg6.0:2.4.14` | HIGH, Trivy 0.77.0 / Ubuntu USN | `2.4.15ubuntu0.1` | обновлён базовый образ до `21.0.13.1_2-jre-jammy`, 0 OS-находок; исправлена, `f237ae9` |
+| CVE-2026-136270 | `libc6:2.35-0ubuntu3.15`, `libc-bin`, `locales` | HIGH, Trivy 0.77.0 / Ubuntu USN | `2.35-0ubuntu3.19` | то же; исправлена, `f237ae9` |
+
+Исходный образ: 5 HIGH в ОС и 12 HIGH/CRITICAL в Java-зависимостях, `trivy image` exit 1
+(`../evidence/lab4/initial/trivy-image.json`). После обновления базового образа и Jackson —
+0 находок ОС (`../evidence/lab4/after/trivy-image-raw.json`).
+
+### Библиотеки приложения (исходный образ)
+
+| CVE | Компонент:версия | Уровень, источник | Исправлено в | Применимость и решение |
+| --- | --- | --- | --- | --- |
+| CVE-2026-89407, CVE-2026-89425 | `jackson-core:2.21.4` | HIGH, Trivy 0.77.0 / GHSA | `2.21.7` (и `2.18.11`, `2.22.3`) | Jackson используется для JSON; обновлён `jackson-bom.version` до `2.21.10`; исправлены, `f237ae9` |
+| CVE-2026-68497 | `jackson-databind:2.21.4` | HIGH, Trivy 0.77.0 / GHSA | `2.21.6` | то же; исправлена, `f237ae9` |
+| CVE-2026-91776, CVE-2026-91777 | `jackson-databind:2.21.4` | HIGH, Trivy 0.77.0 / GHSA | `2.21.7` | то же; исправлены, `f237ae9` |
+| CVE-2026-59414 | `spring-boot-autoconfigure:3.5.16`, `spring-boot-actuator-autoconfigure:3.5.16` | CRITICAL, Trivy 0.77.0 / GHSA | нет (`None`) | PathRequest/EndpointRequest относятся к Spring Security; `spring-security` в зависимостях проекта отсутствует. Адресное исключение в `docs/trivyignore.yaml` до `2027-01-31`, ответственный — Кирилл Южаков; статус: принятый риск (пересмотреть после выхода исправленной версии Spring Boot) |
+| CVE-2026-47884 | `spring-webmvc:6.2.19` | CRITICAL, Trivy 0.77.0 / GHSA | `7.0.9` (для 6.2.x — 6.2.20, не опубликована) | XsltView не используется (Thymeleaf); адресное исключение `docs/trivyignore.yaml` до `2027-01-31`; статус: принятый риск |
+| CVE-2026-47889 | `spring-web:6.2.19` | HIGH, Trivy 0.77.0 / GHSA | `7.0.9` (6.2.20 не опубликована) | WebFlux/Jetty 12 не используются; то же исключение; статус: принятый риск |
+| CVE-2026-47890 | `spring-webmvc:6.2.19` | CRITICAL, Trivy 0.77.0 / GHSA | `7.0.9` (6.2.20 не опубликована) | SSE/WebFlux не используются; то же исключение; статус: принятый риск |
+| CVE-2026-59313 | `spring-webmvc:6.2.19` | CRITICAL, Trivy 0.77.0 / GHSA | `7.0.9` (6.2.20 не опубликована) | функциональный MVC/SSE не используются; то же исключение; статус: принятый риск |
+| CVE-2026-59282 | `spring-beans:6.2.19` | HIGH, Trivy 0.77.0 / GHSA | `7.0.9` (6.2.20 не опубликована) | потенциальный DoS через data binding; то же исключение; статус: принятый риск |
+
+Jackson `2.21.4` не был отмечен SCA ODC (NVD), но найден Trivy (GHSA) — исправление
+внесено в `pom.xml`; после него SCA ODC повторно пройден (exit 0, 0 HIGH/CRITICAL, 6
+MEDIUM/LOW, `../evidence/lab4/after/dependency-check-report.json`), SBOM пересобран
+(`../evidence/lab4/after/bom.json`, 102 компонента, SHA256
+`2e49a61f397b1d36dcc068494ca46f0132abef56bffb5a68d948eaecf5f0ec8d`, валидация
+`after/bom-validation.txt`).
+
+Итог до/после: исходный образ — 5 HIGH ОС + 12 Java HIGH/CRITICAL, `trivy image` exit 1
+(`../evidence/lab4/initial/trivy-image.json`); после исправления без исключений — 7 находок
+(6 уникальных CVE) только в Spring Boot 3.5.16 / Spring Framework 6.2.19, exit 1
+(`../evidence/lab4/after/trivy-image-raw.json`); с адресными исключениями — 0 HIGH/CRITICAL,
+exit 0 (`../evidence/lab4/after/trivy-image.json`).
+
+### Запрет публикации, публикация и ограничения
+
+- Публикация в `gitflic-ci.yaml` — задача `publish` после `secrets`, `build`, `sast`, `sca`,
+  `sbom`, `container-image`, `image-scan`; при exit 1 любого этапа или отсутствии отчёта
+  задача не запускается. Локальная проверка: для `01becc1` `trivy image` exit 1, тег
+  `course-management:01becc1` в реестре отсутствует (`../evidence/lab4/control/blocked-publish.txt`);
+  контрольный небезопасный Dockerfile даёт DS-0002 HIGH, exit 1
+  (`../evidence/lab4/control/trivy-config.json`).
+- Реестр GitFlic `gitflic.mtuci.ru` в этой среде недоступен (сбой инфраструктуры),
+  поэтому публикация воспроизведена локально: образ сохранён в закрытый архив
+  `../evidence/lab4/after/image.tar` (SHA256
+  `6edcb720e9efbf913f72eaf6776ccdf8fba08ba4ea03d6183676ece6f19a8e52`, локальный digest/ID
+  `sha256:d1d1874a4b937b5146fb7e689c8acbea44cb39f870a35cc8f776c432c5f0530d`, тег
+  `course-management:f237ae955d5259553c2ecafb2cc729e49ece8a03`); после `docker load`
+  образ запущен по digest `sha256:d1d1874a4b937b5146fb7e689c8acbea44cb39f870a35cc8f776c432c5f0530d`
+  и прошёл smoke-тест (`../evidence/lab4/after/digest-smoke.txt`). В CI используются
+  переменные `REGISTRY_USER`/`REGISTRY_PASSWORD` (значения вне репозитория); `publish`
+  разрешён только из `main` и после успешных проверок работ 2–4.
+- Ограничения покрытия: Trivy `image` проверяет пакеты ОС, JAR-зависимости и секреты
+  в образе, но не поведение приложения и не заменяет SAST/DAST; `trivy config` проверяет
+  только Dockerfile-правила (LOW DS-0026 не блокирует); база Trivy зафиксирована датой
+  выше; ODC и Trivy используют разные источники уязвимостей, поэтому оба результата
+  сохранены. Секреты сборки и публикации в репозиторий не включены.
+

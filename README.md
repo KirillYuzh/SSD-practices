@@ -1,7 +1,7 @@
 # course-management
 
 Учебное веб-приложение «Управление курсами» (Spring Boot 3.5.16, Thymeleaf, Spring Data JPA, H2).
-Практические работы 01–03: организация репозитория, автоматизация сборки, поиск секретов и SAST, SCA и SBOM.
+Практические работы 01–04: организация репозитория, автоматизация сборки, поиск секретов и SAST, SCA и SBOM, сборка и проверка Docker-образа.
 
 Автор: Кирилл Южаков (k-yu-yuzhakov-edu-mtuci-ru), МТУСИ, РБПО.
 Учебная группа: не указана в выданных материалах.
@@ -18,6 +18,9 @@
 | Semgrep CE       | 1.190.0 (`semgrep/semgrep:1.190.0`)                         |
 | Dependency-Check | OWASP Maven Plugin 13.1.0 (движок 13.1.0)                   |
 | CycloneDX        | Maven Plugin 2.9.3, CLI 0.33.1, JSON 1.6                    |
+| Docker           | 27.4.0                                                      |
+| Trivy            | 0.77.0 (`aquasec/trivy:0.77.0`)                             |
+| Базовый JRE      | `eclipse-temurin:21.0.13.1_2-jre-jammy@sha256:c4967903...`  |
 | Агент GitFlic    | `registry.gitflic.ru/company/gitflic/runner:latest` (5.5.0) |
 
 ## Локальная сборка и запуск
@@ -38,7 +41,7 @@ java -jar target/course-management-0.0.1-SNAPSHOT.jar
 
 ## Структура конвейера
 
-Конфигурация — `gitflic-ci.yaml`, стадии `secrets → build → sast → sca → sbom`:
+Конфигурация — `gitflic-ci.yaml`, стадии `secrets → build → sast → sca → sbom → image → scan → publish`:
 
 - `secrets` (Gitleaks 8.30.1): дерево и история `HEAD` с `--redact` и правилами `.gitleaks.toml`
   (дефолтные + учебное правило `mtuci-training-secret`), `GIT_DEPTH: "0"` — полная история;
@@ -60,6 +63,16 @@ java -jar target/course-management-0.0.1-SNAPSHOT.jar
 - `sbom` (CycloneDX Maven Plugin 2.9.3): `makeAggregateBom` в JSON 1.6,
   `includeTestScope=true`, `reports/bom.json` + `bom.json.sha256` + `sbom-meta.txt`
   (SHA коммита, версия приложения, версия инструмента);
+- `container-image` (`docker:27.5.1-cli`): сборка образа с `--build-arg GIT_REVISION=$CI_COMMIT_SHA`
+  и `APP_VERSION=0.0.1-SNAPSHOT`, сверка SHA256 JAR внутри/вне образа, `docker save` архива,
+  `reports/image-archive.sha256`, `reports/image-meta.txt`;
+- `image-scan` (Trivy 0.77.0): отдельно `trivy config` для Dockerfile и `trivy image --input`
+  для архива с `--ignorefile docs/trivyignore.yaml`, порог HIGH/CRITICAL; отсутствие
+  отчёта трактуется как техническая ошибка; артефакты — `reports/trivy-*.json`;
+- `publish` (`docker:27.5.1-cli`): только из `main` и только после `secrets`, `build`, `sast`,
+  `sca`, `sbom`, `container-image`, `image-scan`; проверяет отчёты Trivy, загружает архив,
+  `docker login` с `REGISTRY_USER`/`REGISTRY_PASSWORD` (вне репозитория), push с тегом
+  `$CI_COMMIT_SHA`, сохраняет `RepoDigest`;
 - `artifacts.when: ALWAYS` — артефакты сохраняются и при падении задачи;
 - `cache` для `.odc-data/` в задаче `sca`; кэш Maven не используется, сборка выполняется
   на чистом checkout (запуск без кэша: переменная `NO_CACHE=1`).
@@ -67,7 +80,8 @@ java -jar target/course-management-0.0.1-SNAPSHOT.jar
 Параметры агента (без секретов): Docker executor, `network_mode: host`,
 смонтирован `/var/run/docker.sock`, тома конфигурации и логов, теги `practices`,
 `CONCURRENCY_MODE=CUSTOM` (4 потока). `REG_URL`/`REG_TOKEN` задаются в окружении контейнера
-и в репозиторий не попадают.
+и в репозиторий не попадают. Задачам `container-image`/`publish` нужен доступ к Docker CLI
+агента (сокет уже смонтирован; привилегии агента не менялись).
 
 ## Практическая работа 2 — секреты и SAST
 
@@ -143,11 +157,62 @@ cyclonedx-cli validate --input-file reports/bom.json --input-version v1.6 --fail
   `after/bom-validation.txt`), контроль (`control-sca/`), метаданные (`after/sca-meta.txt`,
   `after/sbom-meta.txt`). Подробный разбор — `docs/security-findings.md`.
 
+## Практическая работа 4 — Docker-образ, проверка и публикация
+
+- Dockerfile: базовый JRE
+  `eclipse-temurin:21.0.13.1_2-jre-jammy@sha256:c49679030e6d840bd2ec87f6f0fe4bef44f788db4b80128c2b09f71563aa1a7f`,
+  пользователь `10001:10001` (не root), `WORKDIR /app`, метки
+  `org.opencontainers.image.revision/version`, `ENTRYPOINT ["java","-jar","/app/app.jar"]`.
+  `.dockerignore` исключает `.git`, `.env*`, `src`, `target/*` кроме JAR, отчёты и локальные кэши.
+- Реестр: `gitflic.mtuci.ru/project/k-yu-yuzhakov-edu-mtuci-ru/practices/course-management`,
+  пользователь `k-yu-yuzhakov-edu-mtuci-ru`, пароль — `TRANSPORT_TOKEN`/`REGISTRY_PASSWORD`
+  вне репозитория; в CI — переменные `REGISTRY_USER`/`REGISTRY_PASSWORD`. Реестр GitFlic
+  в этой среде недоступен, публикация воспроизведена локально через архив и digest.
+- Локальное воспроизведение:
+
+```sh
+mvn clean verify
+SHA=$(git rev-parse HEAD)
+docker build --build-arg APP_VERSION=0.0.1-SNAPSHOT --build-arg GIT_REVISION="$SHA" \
+  -t "course-management:$SHA" .
+docker run --rm --entrypoint sha256sum "course-management:$SHA" /app/app.jar
+docker save "course-management:$SHA" -o image.tar
+sha256sum image.tar
+# Trivy 0.77.0
+trivy config --severity HIGH,CRITICAL --exit-code 1 Dockerfile
+trivy image --input image.tar --ignorefile docs/trivyignore.yaml \
+  --severity HIGH,CRITICAL --exit-code 1
+```
+
+- До/после: исходный образ (коммит `01becc1`, JAR от `e71dd1a`) — `trivy config` exit 0,
+  `trivy image` exit 1: 5 HIGH ОС + 12 Java HIGH/CRITICAL. Исправление `f237ae9`: базовый
+  образ `21.0.13.1_2-jre-jammy` и `jackson-bom.version=2.21.10`; после без исключений —
+  7 находок (6 уникальных CVE) только в Spring Boot 3.5.16 / Spring Framework 6.2.19;
+  с `docs/trivyignore.yaml` — 0 HIGH/CRITICAL. SCA ODC после правки Jackson: exit 0
+  (6 MEDIUM/LOW), SBOM 102 компонента:
+  `2e49a61f397b1d36dcc068494ca46f0132abef56bffb5a68d948eaecf5f0ec8d`.
+- Контроль: небезопасный исходный Dockerfile (`eclipse-temurin:21-jdk`, без `USER`) →
+  DS-0002 HIGH, exit 1; исходный образ → exit 1; публикация заблокирована, тег `01becc1`
+  в реестре отсутствует.
+- Проверка образа: SHA256 JAR внутри/вне
+  `9437a596dc62cca165b014b05b033eed9a5739ef5aadee5e1101679f69d8cef7`, uid `10001(app)`,
+  smoke: `/actuator/health` → 200 `{"status":"UP"}`, `/login` → 200, `/` → 200. Архив
+  `../evidence/lab4/after/image.tar` SHA256
+  `6edcb720e9efbf913f72eaf6776ccdf8fba08ba4ea03d6183676ece6f19a8e52`, digest/ID
+  `sha256:d1d1874a4b937b5146fb7e689c8acbea44cb39f870a35cc8f776c432c5f0530d`; после
+  `docker load` образ запущен по digest и прошёл smoke-тест.
+- Доказательства: `../evidence/lab4/initial/`, `../evidence/lab4/after/`,
+  `../evidence/lab4/control/`. Подробный разбор и ограничения — `docs/security-findings.md`.
+
 ## История коммитов
 
-````text
-* (docs) docs(lab-3): обновлены README и журнал находок
-* c9fa01f (practice/03-supply-chain) fix(lab-3): обновлены уязвимые зависимости
+```text
+* (docs) docs(lab-4): обновлены README и журнал находок
+* f237ae9 (practice/04-container) fix(lab-4): обновлены базовый образ и Jackson
+* c2f4aa3 ci(lab-4): добавлены сборка, проверка и публикация образа
+* 01becc1 feat(lab-4): добавлены Dockerfile и .dockerignore
+* e71dd1a (practice/03-supply-chain) docs(lab-3): обновлены README и журнал находок
+* c9fa01f fix(lab-3): обновлены уязвимые зависимости
 * 739b530 ci(lab-3): добавлены SCA, SBOM и порог блокировки
 * 4b2f613 (practice/02-code-security) docs(lab-2): обновлены README и журнал находок
 * 763892f test(lab-2): добавлены регрессионные тесты безопасности
@@ -155,12 +220,6 @@ cyclonedx-cli validate --input-file reports/bom.json --input-version v1.6 --fail
 * 7284a87 ci(lab-2): добавлены поиск секретов и SAST в конвейер
 * cef479c (practice/01-build) docs(lab-1): обновлён README и подготовлены security findings
 * 05d976e test(lab-1): восстановлен тест contextLoads
-
-```text
-* 763892f (practice/02-code-security) test(lab-2): добавлены регрессионные тесты безопасности
-* 602d81a fix(lab-2): устранены XXE, SSRF и SQL-инъекция
-* 7284a87 ci(lab-2): добавлены поиск секретов и SAST в конвейер
-* 05d976e (practice/01-build) test(lab-1): восстановлен тест contextLoads
 * 064238b fix(ci): значение artifacts.when для раннера 5.5.0
 * bc9063a test(lab-1): добавлен намеренно падающий тест для проверки CI
 * d7125b3 fix(ci): файл SHA коммита сохраняется после сборки
@@ -186,7 +245,7 @@ cyclonedx-cli validate --input-file reports/bom.json --input-version v1.6 --fail
 |/
 * d82a5fb chore(lab-1): инициализация репозитория и .gitignore
 * a1239be Первый коммит
-````
+```
 
 (коммит с обновлением README и `docs/security-findings.md` добавлен поверх этой истории)
 
