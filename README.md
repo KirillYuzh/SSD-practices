@@ -1,22 +1,24 @@
 # course-management
 
-Учебное веб-приложение «Управление курсами» (Spring Boot 3.5.4, Thymeleaf, Spring Data JPA, H2).
-Практические работы 01–02: организация репозитория, автоматизация сборки, поиск секретов и SAST.
+Учебное веб-приложение «Управление курсами» (Spring Boot 3.5.16, Thymeleaf, Spring Data JPA, H2).
+Практические работы 01–03: организация репозитория, автоматизация сборки, поиск секретов и SAST, SCA и SBOM.
 
 Автор: Кирилл Южаков (k-yu-yuzhakov-edu-mtuci-ru), МТУСИ, РБПО.
 Учебная группа: не указана в выданных материалах.
 
 ## Окружение
 
-| Компонент     | Версия                                                      |
-| ------------- | ----------------------------------------------------------- |
-| JDK           | 21 (OpenJDK 21.0.13.1)                                      |
-| Maven         | 3.9.9 (Maven Wrapper в репозитории)                         |
-| Spring Boot   | 3.5.4                                                       |
-| CI-образ      | `maven:3.9.9-eclipse-temurin-21`                            |
-| Gitleaks      | 8.30.1 (`zricethezav/gitleaks:v8.30.1`)                     |
-| Semgrep CE    | 1.190.0 (`semgrep/semgrep:1.190.0`)                         |
-| Агент GitFlic | `registry.gitflic.ru/company/gitflic/runner:latest` (5.5.0) |
+| Компонент        | Версия                                                      |
+| ---------------- | ----------------------------------------------------------- |
+| JDK              | 21 (OpenJDK 21.0.13.1)                                      |
+| Maven            | 3.9.9 (Maven Wrapper в репозитории)                         |
+| Spring Boot      | 3.5.16 (в lab 2 — 3.5.4)                                    |
+| CI-образ         | `maven:3.9.9-eclipse-temurin-21`                            |
+| Gitleaks         | 8.30.1 (`zricethezav/gitleaks:v8.30.1`)                     |
+| Semgrep CE       | 1.190.0 (`semgrep/semgrep:1.190.0`)                         |
+| Dependency-Check | OWASP Maven Plugin 13.1.0 (движок 13.1.0)                   |
+| CycloneDX        | Maven Plugin 2.9.3, CLI 0.33.1, JSON 1.6                    |
+| Агент GitFlic    | `registry.gitflic.ru/company/gitflic/runner:latest` (5.5.0) |
 
 ## Локальная сборка и запуск
 
@@ -36,7 +38,7 @@ java -jar target/course-management-0.0.1-SNAPSHOT.jar
 
 ## Структура конвейера
 
-Конфигурация — `gitflic-ci.yaml`, стадии `secrets → build → sast`:
+Конфигурация — `gitflic-ci.yaml`, стадии `secrets → build → sast → sca → sbom`:
 
 - `secrets` (Gitleaks 8.30.1): дерево и история `HEAD` с `--redact` и правилами `.gitleaks.toml`
   (дефолтные + учебное правило `mtuci-training-secret`), `GIT_DEPTH: "0"` — полная история;
@@ -49,9 +51,18 @@ java -jar target/course-management-0.0.1-SNAPSHOT.jar
   `ERROR` = High/Critical блокирует, `WARNING` = Medium, `INFO` = Low; техническая ошибка
   (ненулевой код, пустой отчёт, непустой `errors`) блокирует задачу; артефакты —
   `reports/semgrep.json`, логи и метаданные;
+- `sca` (OWASP Dependency-Check 13.1.0): дерево Maven в `reports/dependency-tree.txt`,
+  отчёты HTML/JSON, порог `CVSSv3 >= 7.0` (`failBuildOnCVSS=7`), `failOnError=true`;
+  техническая ошибка (нет отчёта/исключение) и HIGH/CRITICAL блокируют продвижение;
+  кэш базы NVD — `.odc-data/` (cache job `sca`), источник — NVD datafeed 2.0;
+  охват `compile/runtime/provided`, тестовый scope исключён (`skipTestScope=true`);
+  артефакты — `reports/` (`dependency-check-report.*`, `sca-meta.txt`, `sca-db-info.txt`);
+- `sbom` (CycloneDX Maven Plugin 2.9.3): `makeAggregateBom` в JSON 1.6,
+  `includeTestScope=true`, `reports/bom.json` + `bom.json.sha256` + `sbom-meta.txt`
+  (SHA коммита, версия приложения, версия инструмента);
 - `artifacts.when: ALWAYS` — артефакты сохраняются и при падении задачи;
-- `cache` для `.m2/repository/` (распределённый кэш экземпляра не настроен, поэтому сборка
-  фактически выполняется на чистом checkout; запуск без кэша: переменная `NO_CACHE=1`).
+- `cache` для `.odc-data/` в задаче `sca`; кэш Maven не используется, сборка выполняется
+  на чистом checkout (запуск без кэша: переменная `NO_CACHE=1`).
 
 Параметры агента (без секретов): Docker executor, `network_mode: host`,
 смонтирован `/var/run/docker.sock`, тома конфигурации и логов, теги `practices`,
@@ -89,7 +100,61 @@ semgrep scan --no-rewrite-rule-ids --config .semgrep/java.yml --config .semgrep/
   `semgrep-after.json`, `gitleaks-dir.json`, `gitleaks-clean-history.json`,
   `control-secret-step1-*.json`, `control-secret-step2-*.json`, `control-sast-*.json`).
 
+## Практическая работа 3 — SCA и SBOM
+
+- Плагины в `pom.xml`: `org.owasp:dependency-check-maven:13.1.0` (HTML/JSON,
+  `failBuildOnCVSS=7`, `failOnError=true`, `skipTestScope=true`, datafeed NVD 2.0,
+  каталог базы `.odc-data/`) и `org.cyclonedx:cyclonedx-maven-plugin:2.9.3`
+  (JSON 1.6, `makeAggregateBom`, `includeTestScope=true`).
+- Локальное воспроизведение:
+
+```sh
+# дерево зависимостей
+mvn -B dependency:tree -DoutputFile=reports/dependency-tree.txt
+
+# SCA с локальным кэшем базы; без -DdataDirectory используется .odc-data/
+mvn -B org.owasp:dependency-check-maven:13.1.0:check -DdataDirectory=.odc-data
+
+# SBOM и его контрольная сумма
+mvn -B org.cyclonedx:cyclonedx-maven-plugin:2.9.3:makeAggregateBom \
+  -DoutputFormat=json -DoutputName=bom -DoutputDirectory=reports -DincludeTestScope=true
+sha256sum reports/bom.json > reports/bom.json.sha256
+
+# валидация SBOM (CycloneDX CLI 0.33.1)
+cyclonedx-cli validate --input-file reports/bom.json --input-version v1.6 --fail-on-errors
+```
+
+- Порог: `CVSSv3 >= 7.0` (HIGH/CRITICAL); любая техническая ошибка/отсутствие отчёта
+  блокирует задачу. Исключения — только `docs/dependency-check-suppressions.xml`:
+  12 конкретных CVE для `org.springframework:spring-*@6.2.19`, срок пересмотра
+  `2027-01-31` (Spring 6.2.20 в Maven Central отсутствует на 2026-12-25).
+- Исправление зависимостей (коммит `c9fa01f`): Spring Boot `3.5.4 → 3.5.16`,
+  Tomcat `10.1.43 → 10.1.63`, Log4j `2.24.3 → 2.25.6`, Jackson `2.19.2 → 2.21.4`,
+  Thymeleaf `3.1.3 → 3.1.5`, `dom4j:dom4j:1.6.1 → org.dom4j:dom4j:2.1.4`.
+  Итог: до обновления 74 записи CVSSv3 >= 7.0 (60 уникальных CVE), после — 12 уникальных
+  CVE только в Spring Framework 6.2.19 (принятый риск), 0 блокирующих с исключением.
+- Контрольная ветка `test/03-control-sca` (коммит `d3f490f`, не сливается): добавлена
+  `org.apache.commons:commons-text:1.9` → ODC exit 1, `CVE-2022-42889` CRITICAL 9.8.
+  Технический отказ (`NoDataException`, exit 1) — `../evidence/lab3/odc-technical-failure.log`.
+- Доказательства: `../evidence/lab3/` — отчёты до/после (`dependency-check-report.*`,
+  `after/dependency-check-report.*`, `after/dependency-check-raw.*`), деревья
+  (`dependency-tree.txt`, `after/dependency-tree-after.txt`), SBOM до/после
+  (`bom.json`, `after/bom.json` + SHA256), валидация (`bom-validation.txt`,
+  `after/bom-validation.txt`), контроль (`control-sca/`), метаданные (`after/sca-meta.txt`,
+  `after/sbom-meta.txt`). Подробный разбор — `docs/security-findings.md`.
+
 ## История коммитов
+
+````text
+* (docs) docs(lab-3): обновлены README и журнал находок
+* c9fa01f (practice/03-supply-chain) fix(lab-3): обновлены уязвимые зависимости
+* 739b530 ci(lab-3): добавлены SCA, SBOM и порог блокировки
+* 4b2f613 (practice/02-code-security) docs(lab-2): обновлены README и журнал находок
+* 763892f test(lab-2): добавлены регрессионные тесты безопасности
+* 602d81a fix(lab-2): устранены XXE, SSRF и SQL-инъекция
+* 7284a87 ci(lab-2): добавлены поиск секретов и SAST в конвейер
+* cef479c (practice/01-build) docs(lab-1): обновлён README и подготовлены security findings
+* 05d976e test(lab-1): восстановлен тест contextLoads
 
 ```text
 * 763892f (practice/02-code-security) test(lab-2): добавлены регрессионные тесты безопасности
@@ -121,7 +186,7 @@ semgrep scan --no-rewrite-rule-ids --config .semgrep/java.yml --config .semgrep/
 |/
 * d82a5fb chore(lab-1): инициализация репозитория и .gitignore
 * a1239be Первый коммит
-```
+````
 
 (коммит с обновлением README и `docs/security-findings.md` добавлен поверх этой истории)
 
