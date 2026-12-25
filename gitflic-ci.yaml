@@ -8,6 +8,9 @@ stages:
   - sast
   - sca
   - sbom
+  - image
+  - scan
+  - publish
 
 variables:
   MAVEN_OPTS: "-Dmaven.repo.local=.m2/repository"
@@ -139,6 +142,110 @@ sbom:
       sha256sum reports/bom.json > reports/bom.json.sha256
       perl -MJSON::PP -e 'local $/; open my $fh, "<", $ARGV[0] or die; $d = decode_json(<$fh>); print "bomFormat $d->{bomFormat}\nspecVersion $d->{specVersion}\ncomponents ", scalar(@{$d->{components} || []}), "\n";' reports/bom.json > reports/bom-validation.txt
       cat reports/sbom-meta.txt reports/bom.json.sha256 reports/bom-validation.txt
+  artifacts:
+    when: ALWAYS
+    expire_in: 1 month
+    paths:
+      - reports/
+
+container-image:
+  stage: image
+  needs:
+    - build
+    - sast
+    - sca
+    - sbom
+  image:
+    name: docker:27.5.1-cli
+    pull_policy: if-not-present
+  tags:
+    - practices
+  script:
+    - |
+      mkdir -p reports
+      IMAGE="course-management:$CI_COMMIT_SHA"
+      docker build --build-arg APP_VERSION="0.0.1-SNAPSHOT" --build-arg GIT_REVISION="$CI_COMMIT_SHA" -t "$IMAGE" .
+      docker save "$IMAGE" -o "reports/course-management-$CI_COMMIT_SHA.tar"
+      sha256sum "reports/course-management-$CI_COMMIT_SHA.tar" > reports/image-archive.sha256
+      outside=$(sha256sum target/course-management-0.0.1-SNAPSHOT.jar | awk '{print $1}')
+      inside=$(docker run --rm --entrypoint sha256sum "$IMAGE" /app/app.jar | awk '{print $1}')
+      printf 'commit=%s\nimage=%s\narchive=reports/course-management-%s.tar\njar_outside=%s\njar_inside=%s\n' "$CI_COMMIT_SHA" "$IMAGE" "$CI_COMMIT_SHA" "$outside" "$inside" > reports/image-meta.txt
+      cat reports/image-meta.txt
+      [ "$outside" = "$inside" ]
+  artifacts:
+    when: ALWAYS
+    expire_in: 1 month
+    paths:
+      - reports/
+
+image-scan:
+  stage: scan
+  needs:
+    - container-image
+  image:
+    name: aquasec/trivy:0.77.0
+    pull_policy: if-not-present
+  tags:
+    - practices
+  script:
+    - |
+      mkdir -p reports
+      rc_cfg=0
+      rc_img=0
+      trivy config --format json --output reports/trivy-config.json --severity HIGH,CRITICAL --exit-code 1 Dockerfile || rc_cfg=$?
+      trivy image --input "reports/course-management-$CI_COMMIT_SHA.tar" --ignorefile docs/trivyignore.yaml --format json --output reports/trivy-image.json --severity HIGH,CRITICAL --exit-code 1 || rc_img=$?
+      printf 'commit=%s\ntool=trivy 0.77.0\nconfig_exit=%s\nimage_exit=%s\n' "$CI_COMMIT_SHA" "$rc_cfg" "$rc_img" > reports/trivy-meta.txt
+      cat reports/trivy-meta.txt
+      if [ ! -s reports/trivy-config.json ] || [ ! -s reports/trivy-image.json ]; then
+        echo "Trivy technical failure: report missing"
+        exit 1
+      fi
+      if [ "$rc_cfg" -ne 0 ] || [ "$rc_img" -ne 0 ]; then
+        echo "Image checks blocked: HIGH/CRITICAL findings"
+        exit 1
+      fi
+  artifacts:
+    when: ALWAYS
+    expire_in: 1 month
+    paths:
+      - reports/
+
+publish:
+  stage: publish
+  needs:
+    - secrets
+    - build
+    - sast
+    - sca
+    - sbom
+    - container-image
+    - image-scan
+  image:
+    name: docker:27.5.1-cli
+    pull_policy: if-not-present
+  tags:
+    - practices
+  variables:
+    REGISTRY_HOST: gitflic.mtuci.ru
+    REGISTRY_IMAGE: gitflic.mtuci.ru/project/k-yu-yuzhakov-edu-mtuci-ru/practices/course-management
+  script:
+    - |
+      if [ "${CI_COMMIT_REF_NAME:-}" != "main" ]; then
+        echo "Publish is allowed only from trusted main"
+        exit 0
+      fi
+      if [ -z "${REGISTRY_USER:-}" ] || [ -z "${REGISTRY_PASSWORD:-}" ]; then
+        echo "Registry credentials are not configured"
+        exit 1
+      fi
+      test -s reports/trivy-config.json
+      test -s reports/trivy-image.json
+      test -s "reports/course-management-$CI_COMMIT_SHA.tar"
+      docker load -i "reports/course-management-$CI_COMMIT_SHA.tar"
+      echo "$REGISTRY_PASSWORD" | docker login "$REGISTRY_HOST" -u "$REGISTRY_USER" --password-stdin
+      docker tag "course-management:$CI_COMMIT_SHA" "$REGISTRY_IMAGE:$CI_COMMIT_SHA"
+      docker push "$REGISTRY_IMAGE:$CI_COMMIT_SHA"
+      docker image inspect "$REGISTRY_IMAGE:$CI_COMMIT_SHA" --format '{{index .RepoDigests 0}}' > reports/image-digest.txt
   artifacts:
     when: ALWAYS
     expire_in: 1 month
