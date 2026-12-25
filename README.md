@@ -1,7 +1,10 @@
 # course-management
 
 Учебное веб-приложение «Управление курсами» (Spring Boot 3.5.4, Thymeleaf, Spring Data JPA, H2).
-Практическая работа 01 — организация репозитория и автоматизация сборки в GitFlic.
+Практические работы 01–02: организация репозитория, автоматизация сборки, поиск секретов и SAST.
+
+Автор: Кирилл Южаков (k-yu-yuzhakov-edu-mtuci-ru), МТУСИ, РБПО.
+Учебная группа: не указана в выданных материалах.
 
 ## Окружение
 
@@ -11,6 +14,8 @@
 | Maven         | 3.9.9 (Maven Wrapper в репозитории)                         |
 | Spring Boot   | 3.5.4                                                       |
 | CI-образ      | `maven:3.9.9-eclipse-temurin-21`                            |
+| Gitleaks      | 8.30.1 (`zricethezav/gitleaks:v8.30.1`)                     |
+| Semgrep CE    | 1.190.0 (`semgrep/semgrep:1.190.0`)                         |
 | Агент GitFlic | `registry.gitflic.ru/company/gitflic/runner:latest` (5.5.0) |
 
 ## Локальная сборка и запуск
@@ -31,26 +36,65 @@ java -jar target/course-management-0.0.1-SNAPSHOT.jar
 
 ## Структура конвейера
 
-Конфигурация — `gitflic-ci.yaml`:
+Конфигурация — `gitflic-ci.yaml`, стадии `secrets → build → sast`:
 
-- образ `maven:3.9.9-eclipse-temurin-21`, `pull_policy: if-not-present`;
-- стадия `build`, задача `build`, тег агента `practices`;
-- шаги: `mvn -B clean verify`, запись `target/commit-sha.txt`, расчёт `target/jar-sha256.txt`;
-- артефакты: JAR `target/course-management-*.jar`, отчёты `target/surefire-reports/`,
-  `target/commit-sha.txt`, `target/jar-sha256.txt`, JUnit-отчёт;
+- `secrets` (Gitleaks 8.30.1): дерево и история `HEAD` с `--redact` и правилами `.gitleaks.toml`
+  (дефолтные + учебное правило `mtuci-training-secret`), `GIT_DEPTH: "0"` — полная история;
+  любая находка или техническая ошибка блокирует `build`; артефакты — `reports/gitleaks-*.json`;
+- `build` (`maven:3.9.9-eclipse-temurin-21`): `mvn -B clean verify`, запись
+  `target/commit-sha.txt`, расчёт `target/jar-sha256.txt`; артефакты — JAR,
+  `target/surefire-reports/`, `commit-sha.txt`, `jar-sha256.txt`, JUnit-отчёт;
+- `sast` (Semgrep CE 1.190.0): правила `.semgrep/java.yml` (зафиксированный снимок `p/java`,
+  60 правил от 2026-12-25) и `.semgrep/project.yml` (dom4j SAXReader, RestTemplate); порог:
+  `ERROR` = High/Critical блокирует, `WARNING` = Medium, `INFO` = Low; техническая ошибка
+  (ненулевой код, пустой отчёт, непустой `errors`) блокирует задачу; артефакты —
+  `reports/semgrep.json`, логи и метаданные;
 - `artifacts.when: ALWAYS` — артефакты сохраняются и при падении задачи;
 - `cache` для `.m2/repository/` (распределённый кэш экземпляра не настроен, поэтому сборка
-  фактически выполняется на чистом checkout; запуск без кэша: переменная `NO_CACHE=1`);
-- `ARTIFACT_DOWNLOAD_STRATEGY: "none"` — загрузка артефактов предыдущих задач отключена.
+  фактически выполняется на чистом checkout; запуск без кэша: переменная `NO_CACHE=1`).
 
 Параметры агента (без секретов): Docker executor, `network_mode: host`,
 смонтирован `/var/run/docker.sock`, тома конфигурации и логов, теги `practices`,
 `CONCURRENCY_MODE=CUSTOM` (4 потока). `REG_URL`/`REG_TOKEN` задаются в окружении контейнера
 и в репозиторий не попадают.
 
+## Практическая работа 2 — секреты и SAST
+
+- Правила поиска секретов: `.gitleaks.toml` (`[extend] useDefault = true` + правило
+  `mtuci-training-secret`, regex `MTUCI_SECRET_[A-Za-z0-9]{8,}`).
+- Локальное воспроизведение проверок:
+
+```sh
+# секреты: дерево и история текущей ветки, маскированный JSON
+docker run --rm -v "$PWD:/repo" -w /repo zricethezav/gitleaks:v8.30.1 \
+  gitleaks dir --config .gitleaks.toml --redact -f json -r reports/gitleaks-dir.json .
+docker run --rm -v "$PWD:/repo" -w /repo zricethezav/gitleaks:v8.30.1 \
+  gitleaks git --config .gitleaks.toml --redact -f json -r reports/gitleaks-history.json --log-opts=HEAD .
+
+# SAST: фиксированные Java/web-правила
+semgrep scan --no-rewrite-rule-ids --config .semgrep/java.yml --config .semgrep/project.yml \
+  --json --metrics=off --output reports/semgrep.json src
+```
+
+- Контрольные ветки (локально, в `main` не сливаются): `test/02-control-secret` —
+  синтетический неработающий секрет `MTUCI_SECRET_...`, обнаружен в дереве и истории; после
+  удаления строки новым коммитом дерево чистое, история продолжает блокировать запуск;
+  `test/02-control-sast` — контрольный XXE, правило `mtuci.java.xxe.saxreader` даёт
+  `SAST errors: 0 blocking: 1` (exit 1).
+- Исправления: XXE (`XmlController`), SSRF (`ProxyController`, `CourseController`) через
+  `UrlSafety.requirePublicHttpsUrl`, SQL-инъекция (`CourseService`) — коммит `602d81a`;
+  регрессионные тесты `SecurityRegressionTests` — коммит `763892f`; Semgrep после
+  исправления: 0 находок. Подробный журнал — `docs/security-findings.md`.
+- Локальные отчёты проверок: `../evidence/lab2/` (`semgrep-before.json`,
+  `semgrep-after.json`, `gitleaks-dir.json`, `gitleaks-clean-history.json`,
+  `control-secret-step1-*.json`, `control-secret-step2-*.json`, `control-sast-*.json`).
+
 ## История коммитов
 
 ```text
+* 763892f (practice/02-code-security) test(lab-2): добавлены регрессионные тесты безопасности
+* 602d81a fix(lab-2): устранены XXE, SSRF и SQL-инъекция
+* 7284a87 ci(lab-2): добавлены поиск секретов и SAST в конвейер
 * 05d976e (practice/01-build) test(lab-1): восстановлен тест contextLoads
 * 064238b fix(ci): значение artifacts.when для раннера 5.5.0
 * bc9063a test(lab-1): добавлен намеренно падающий тест для проверки CI
