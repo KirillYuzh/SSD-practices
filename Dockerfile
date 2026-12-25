@@ -1,4 +1,4 @@
-FROM eclipse-temurin:21.0.12.1_1-jre-jammy@sha256:9603446cf51296842eab342514857cf7ab55a8891cd564e6c68ec237fae65a16
+FROM eclipse-temurin:21.0.13.1_2-jre-jammy@sha256:c49679030e6d840bd2ec87f6f0fe4bef44f788db4b80128c2b09f71563aa1a7f
 
 ARG APP_VERSION=0.0.1-SNAPSHOT
 ARG GIT_REVISION=unknown
