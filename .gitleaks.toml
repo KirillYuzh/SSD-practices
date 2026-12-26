@@ -1,0 +1,10 @@
+title = "MTUCI lab 2 gitleaks config"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "mtuci-training-secret"
+description = "MTUCI synthetic training secret"
+regex = '''MTUCI_SECRET_[A-Za-z0-9]{8,}'''
+tags = ["secret", "training"]

@@ -1,0 +1,415 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      no_cache:
+        description: "Run without Maven/dependency-check caches"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: course-management
+
+jobs:
+  secrets:
+    name: Gitleaks secrets scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Gitleaks 8.30.1
+        run: |
+          curl -fsSL -o /tmp/gitleaks.tar.gz \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          sudo install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+
+      - name: Scan working tree and history
+        run: |
+          mkdir -p reports
+          rc=0
+          gitleaks dir --config .gitleaks.toml --redact --report-format json --report-path reports/gitleaks-dir.json . 2> reports/gitleaks-dir.log || rc=1
+          gitleaks git --config .gitleaks.toml --redact --report-format json --report-path reports/gitleaks-history.json --log-opts=HEAD . 2> reports/gitleaks-history.log || rc=1
+          printf 'commit=%s\ntool=gitleaks 8.30.1\n' "${GITHUB_SHA}" > reports/gitleaks-meta.txt
+          cat reports/gitleaks-meta.txt
+          exit $rc
+
+      - name: Upload secrets reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lab4-secrets-reports
+          path: reports/
+          if-no-files-found: warn
+
+  build:
+    name: Maven build and tests
+    needs: [secrets]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache Maven repository
+        if: ${{ inputs.no_cache != true }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            ${{ runner.os }}-maven-
+
+      - name: Build, test and package
+        run: |
+          chmod +x mvnw
+          ./mvnw -B clean verify
+          echo "${GITHUB_SHA}" > target/commit-sha.txt
+          sha256sum target/course-management-*.jar > target/jar-sha256.txt
+          cat target/commit-sha.txt target/jar-sha256.txt
+
+      - name: Upload build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lab4-build-artifacts
+          path: |
+            target/course-management-*.jar
+            target/surefire-reports/
+            target/commit-sha.txt
+            target/jar-sha256.txt
+          if-no-files-found: warn
+
+  sast:
+    name: Semgrep SAST
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run Semgrep 1.190.0
+        run: |
+          mkdir -p reports
+          rc=0
+          docker run --rm \
+            -v "${PWD}:/src" -w /src \
+            semgrep/semgrep:1.190.0 \
+            semgrep scan --no-rewrite-rule-ids \
+              --config .semgrep/java.yml \
+              --config .semgrep/project.yml \
+              --json --metrics=off \
+              --output reports/semgrep.json src 2> reports/semgrep.log || rc=$?
+          printf 'commit=%s\ntool=semgrep 1.190.0\nsemgrep_exit=%s\n' "${GITHUB_SHA}" "$rc" > reports/sast-meta.txt
+          if [ "$rc" -ne 0 ]; then
+            echo "SAST technical failure (exit $rc)"
+            exit 1
+          fi
+          if [ ! -s reports/semgrep.json ]; then
+            echo "SAST report missing"
+            exit 1
+          fi
+          python3 -c "import json,sys; d=json.load(open('reports/semgrep.json')); errs=d.get('errors') or []; blocking=[r for r in d.get('results',[]) if r.get('extra',{}).get('severity')=='ERROR']; print('SAST errors:', len(errs), 'blocking:', len(blocking)); sys.exit(1 if errs or blocking else 0)"
+
+      - name: Upload SAST reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lab4-sast-reports
+          path: reports/
+          if-no-files-found: warn
+
+  sca:
+    name: OWASP dependency-check SCA
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache Maven repository
+        if: ${{ inputs.no_cache != true }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            ${{ runner.os }}-maven-
+
+      - name: Cache dependency-check NVD data
+        if: ${{ inputs.no_cache != true }}
+        uses: actions/cache@v4
+        with:
+          path: .odc-data
+          key: ${{ runner.os }}-odc-data-v1
+          restore-keys: |
+            ${{ runner.os }}-odc-data-
+
+      - name: Run dependency-check 13.1.0
+        run: |
+          mkdir -p reports
+          chmod +x mvnw
+          ./mvnw -B dependency:tree -DoutputFile=reports/dependency-tree.txt
+          rc=0
+          ./mvnw -B org.owasp:dependency-check-maven:13.1.0:check > reports/dependency-check.log 2>&1 || rc=$?
+          printf 'commit=%s\ntool=dependency-check-maven 13.1.0\nsca_exit=%s\n' "${GITHUB_SHA}" "$rc" > reports/sca-meta.txt
+          if [ ! -s reports/dependency-check-report.json ]; then
+            echo "SCA technical failure: report missing (exit $rc)"
+            exit 1
+          fi
+          perl -MJSON::PP -e 'local $/; open my $fh, "<", $ARGV[0] or die; $d = decode_json(<$fh>); print "engine $d->{scanInfo}{engineVersion}\n"; print "$_->{name}: $_->{timestamp}\n" for @{$d->{scanInfo}{dataSource} || []}; $b = 0; for $x (@{$d->{dependencies} || []}) { for $v (@{$x->{vulnerabilities} || []}) { $b++ if !$v->{isSuppressed} && ($v->{severity} eq "HIGH" || $v->{severity} eq "CRITICAL") } } print "blocking_high_critical $b\n";' reports/dependency-check-report.json > reports/sca-db-info.txt
+          cat reports/sca-db-info.txt
+          if [ "$rc" -ne 0 ]; then
+            echo "SCA blocked: High/Critical findings or errors (exit $rc)"
+            exit 1
+          fi
+
+      - name: Upload SCA reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lab4-sca-reports
+          path: reports/
+          if-no-files-found: warn
+
+  sbom:
+    name: CycloneDX SBOM
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache Maven repository
+        if: ${{ inputs.no_cache != true }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            ${{ runner.os }}-maven-
+
+      - name: Generate SBOM 2.9.3
+        run: |
+          mkdir -p reports
+          chmod +x mvnw
+          ./mvnw -B org.cyclonedx:cyclonedx-maven-plugin:2.9.3:makeAggregateBom \
+            -DoutputFormat=json -DoutputName=bom -DoutputDirectory=reports -DincludeTestScope=true
+          if [ ! -s reports/bom.json ]; then
+            echo "SBOM technical failure: bom.json missing"
+            exit 1
+          fi
+          version=$(perl -MJSON::PP -e 'local $/; open my $fh, "<", $ARGV[0] or die; $d = decode_json(<$fh>); print $d->{metadata}{component}{version};' reports/bom.json)
+          printf 'commit=%s\nversion=%s\ntool=cyclonedx-maven-plugin 2.9.3\n' "${GITHUB_SHA}" "$version" > reports/sbom-meta.txt
+          sha256sum reports/bom.json > reports/bom.json.sha256
+          perl -MJSON::PP -e 'local $/; open my $fh, "<", $ARGV[0] or die; $d = decode_json(<$fh>); print "bomFormat $d->{bomFormat}\nspecVersion $d->{specVersion}\ncomponents ", scalar(@{$d->{components} || []}), "\n";' reports/bom.json > reports/bom-validation.txt
+          cat reports/sbom-meta.txt reports/bom.json.sha256 reports/bom-validation.txt
+
+      - name: Upload SBOM reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lab4-sbom-reports
+          path: reports/
+          if-no-files-found: warn
+
+  container-image:
+    name: Build Docker image and verify JAR
+    needs: [build, sast, sca, sbom]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: lab4-build-artifacts
+          path: target
+
+      - name: Build image and compare JAR SHA256
+        run: |
+          mkdir -p reports
+          test -s target/course-management-0.0.1-SNAPSHOT.jar
+          IMAGE="${IMAGE_NAME}:${GITHUB_SHA}"
+          docker build \
+            --build-arg APP_VERSION="0.0.1-SNAPSHOT" \
+            --build-arg GIT_REVISION="${GITHUB_SHA}" \
+            -t "$IMAGE" .
+          docker save "$IMAGE" -o "reports/course-management-${GITHUB_SHA}.tar"
+          sha256sum "reports/course-management-${GITHUB_SHA}.tar" > reports/image-archive.sha256
+          outside=$(sha256sum target/course-management-0.0.1-SNAPSHOT.jar | awk '{print $1}')
+          inside=$(docker run --rm --entrypoint sha256sum "$IMAGE" /app/app.jar | awk '{print $1}')
+          printf 'commit=%s\nimage=%s\narchive=reports/course-management-%s.tar\njar_outside=%s\njar_inside=%s\n' \
+            "${GITHUB_SHA}" "$IMAGE" "${GITHUB_SHA}" "$outside" "$inside" > reports/image-meta.txt
+          cat reports/image-meta.txt reports/image-archive.sha256
+          [ "$outside" = "$inside" ]
+
+      - name: Upload image artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lab4-image-artifacts
+          path: reports/
+          if-no-files-found: warn
+
+  image-scan:
+    name: Trivy config and image scan
+    needs: [container-image]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: lab4-image-artifacts
+          path: reports
+
+      - name: Run Trivy 0.77.0 config and image scans
+        run: |
+          mkdir -p reports
+          docker run --rm aquasec/trivy:0.77.0 --version > reports/trivy-version.txt
+          rc_cfg=0
+          rc_img=0
+          docker run --rm \
+            -v "${PWD}:/workspace" -w /workspace \
+            -e TRIVY_CACHE_DIR=/tmp/trivy-cache \
+            aquasec/trivy:0.77.0 config \
+              --format json --output reports/trivy-config.json \
+              --severity HIGH,CRITICAL --exit-code 1 Dockerfile || rc_cfg=$?
+          docker run --rm \
+            -v "${PWD}:/workspace" -w /workspace \
+            -e TRIVY_CACHE_DIR=/tmp/trivy-cache \
+            aquasec/trivy:0.77.0 image \
+              --input "reports/course-management-${GITHUB_SHA}.tar" \
+              --ignorefile docs/trivyignore.yaml \
+              --format json --output reports/trivy-image.json \
+              --severity HIGH,CRITICAL --exit-code 1 || rc_img=$?
+          printf 'commit=%s\ntool=trivy 0.77.0\nconfig_exit=%s\nimage_exit=%s\n' \
+            "${GITHUB_SHA}" "$rc_cfg" "$rc_img" > reports/trivy-meta.txt
+          cat reports/trivy-meta.txt reports/trivy-version.txt
+          if [ ! -s reports/trivy-config.json ] || [ ! -s reports/trivy-image.json ]; then
+            echo "Trivy technical failure: report missing"
+            exit 1
+          fi
+          if [ "$rc_cfg" -ne 0 ] || [ "$rc_img" -ne 0 ]; then
+            echo "Image checks blocked: HIGH/CRITICAL findings"
+            exit 1
+          fi
+
+      - name: Upload scan reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lab4-scan-reports
+          path: |
+            reports/trivy-config.json
+            reports/trivy-image.json
+            reports/trivy-meta.txt
+            reports/trivy-version.txt
+          if-no-files-found: warn
+
+  publish:
+    name: Publish image to GHCR
+    if: ${{ github.ref == 'refs/heads/main' }}
+    needs: [secrets, build, sast, sca, sbom, container-image, image-scan]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: lab4-image-artifacts
+          path: reports
+
+      - name: Download scan reports
+        uses: actions/download-artifact@v4
+        with:
+          name: lab4-scan-reports
+          path: reports
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push verified image by SHA and pull by digest
+        run: |
+          set -euo pipefail
+          test -s reports/trivy-config.json
+          test -s reports/trivy-image.json
+          test -s "reports/course-management-${GITHUB_SHA}.tar"
+          IMAGE_REPO="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          docker load -i "reports/course-management-${GITHUB_SHA}.tar"
+          docker tag "${IMAGE_NAME}:${GITHUB_SHA}" "${IMAGE_REPO}:${GITHUB_SHA}"
+          push_output=$(docker push "${IMAGE_REPO}:${GITHUB_SHA}" 2>&1 | tee /dev/stderr)
+          digest_sha=$(printf '%s\n' "$push_output" | grep -Eo 'digest: sha256:[0-9a-f]{64}' | tail -n 1 | awk '{print $2}')
+          if [ -z "$digest_sha" ]; then
+            echo "Registry digest not found in docker push output"
+            exit 1
+          fi
+          digest="${IMAGE_REPO}@${digest_sha}"
+          printf 'image=%s\ntag=%s\ndigest=%s\n' "${IMAGE_REPO}" "${GITHUB_SHA}" "$digest" > reports/image-digest.txt
+          cat reports/image-digest.txt
+          docker pull "$digest"
+          docker run -d --name smoke -p 18080:8080 "$digest"
+          ok=0
+          for i in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:18080/actuator/health > reports/smoke-test.txt 2>/dev/null; then
+              ok=1
+              break
+            fi
+            sleep 2
+          done
+          docker rm -f smoke >/dev/null || true
+          cat reports/smoke-test.txt || true
+          [ "$ok" = "1" ]
+
+      - name: Upload publish metadata
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lab4-publish-report
+          path: |
+            reports/image-digest.txt
+            reports/smoke-test.txt
+            reports/image-meta.txt
+            reports/image-archive.sha256
+            reports/trivy-config.json
+            reports/trivy-image.json
+          if-no-files-found: warn
