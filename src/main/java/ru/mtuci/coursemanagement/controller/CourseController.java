@@ -18,6 +18,7 @@ import org.springframework.web.client.RestTemplate;
 import ru.mtuci.coursemanagement.model.Course;
 import ru.mtuci.coursemanagement.repository.CourseRepository;
 import ru.mtuci.coursemanagement.service.CourseService;
+import ru.mtuci.coursemanagement.service.UrlSafety;
 
 import java.util.List;
 
@@ -77,7 +78,7 @@ public class CourseController {
     @ResponseBody
     public String importFromUrl(@RequestParam String url) {
         RestTemplate rt = new RestTemplate();
-        String json = rt.getForObject(url, String.class);
+        String json = rt.getForObject(UrlSafety.requirePublicHttpsUrl(url), String.class);
         log.info("Импортированы данные курсов (raw): {}", json);
         return "OK";
     }
