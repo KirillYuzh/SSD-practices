@@ -1,117 +1,117 @@
-# practices
+# course-management
 
-***
-##  С чего начать?
-Для того, чтобы облегчить знакомство с сервисом GitFlic и первые шаги в нём, мы подготовили несколько рекомендаций.  
-Уже опытный пользователь? Отредактируйте данный **README** файл по своему усмотрению.  
-Не знаете что добавить в него? Перейдите в раздел `"Что должен содержать README файл"`, в котором описаны ключевые компоненты хорошего README файла. 
+Учебное веб-приложение «Управление курсами» (Spring Boot 3.5.4, Thymeleaf, Spring Data JPA, H2).
+Практическая работа 01 — организация репозитория и автоматизация сборки в GitFlic.
 
-## Добавьте свои файлы
-Если вы решили начать разработку проекта с создания репозитория в нашем сервисе, тогда клонируйте себе данный репозиторий следующим образом:
+## Окружение
 
+| Компонент     | Версия                                                      |
+| ------------- | ----------------------------------------------------------- |
+| JDK           | 21 (OpenJDK 21.0.13.1)                                      |
+| Maven         | 3.9.9 (Maven Wrapper в репозитории)                         |
+| Spring Boot   | 3.5.4                                                       |
+| CI-образ      | `maven:3.9.9-eclipse-temurin-21`                            |
+| Агент GitFlic | `registry.gitflic.ru/company/gitflic/runner:latest` (5.5.0) |
 
+## Локальная сборка и запуск
+
+```sh
+# сборка, тесты и упаковка без пропуска тестов
+mvn clean verify
+
+# либо через Maven Wrapper
+./mvnw clean verify
+
+# запуск JAR
+java -jar target/course-management-0.0.1-SNAPSHOT.jar
 ```
-git clone https://gitflic.mtuci.ru/project/k-yu-yuzhakov-edu-mtuci-ru/practices.git
-cd practices
-**добавьте первые файлы вашего проекта**
-git add .
-git commit -m "Первый коммит"
-git push -u origin master
+
+После запуска приложение доступно на `http://localhost:8080`.
+Демо-учётные записи из `src/main/resources/data.sql`: `teacher` / `password`, `student` / `password`.
+
+## Структура конвейера
+
+Конфигурация — `gitflic-ci.yaml`:
+
+- образ `maven:3.9.9-eclipse-temurin-21`, `pull_policy: if-not-present`;
+- стадия `build`, задача `build`, тег агента `practices`;
+- шаги: `mvn -B clean verify`, запись `target/commit-sha.txt`, расчёт `target/jar-sha256.txt`;
+- артефакты: JAR `target/course-management-*.jar`, отчёты `target/surefire-reports/`,
+  `target/commit-sha.txt`, `target/jar-sha256.txt`, JUnit-отчёт;
+- `artifacts.when: ALWAYS` — артефакты сохраняются и при падении задачи;
+- `cache` для `.m2/repository/` (распределённый кэш экземпляра не настроен, поэтому сборка
+  фактически выполняется на чистом checkout; запуск без кэша: переменная `NO_CACHE=1`);
+- `ARTIFACT_DOWNLOAD_STRATEGY: "none"` — загрузка артефактов предыдущих задач отключена.
+
+Параметры агента (без секретов): Docker executor, `network_mode: host`,
+смонтирован `/var/run/docker.sock`, тома конфигурации и логов, теги `practices`,
+`CONCURRENCY_MODE=CUSTOM` (4 потока). `REG_URL`/`REG_TOKEN` задаются в окружении контейнера
+и в репозиторий не попадают.
+
+## История коммитов
+
+```text
+* 05d976e (practice/01-build) test(lab-1): восстановлен тест contextLoads
+* 064238b fix(ci): значение artifacts.when для раннера 5.5.0
+* bc9063a test(lab-1): добавлен намеренно падающий тест для проверки CI
+* d7125b3 fix(ci): файл SHA коммита сохраняется после сборки
+* 3f3921f ci(lab-1): отключена загрузка артефактов перед сборкой
+* 4a522f4 fix(ci): возвращено значение artifacts.when для агента 4.4.2
+* 373058e fix(ci): исправлено значение artifacts.when для агента
+* cd106ca fix(ci): исправлена конфигурация кэша и запуск сборки
+* 84b5dae ci(lab-1): сборка, тесты и упаковка на агенте
+* 7c03fde (feature/tests) test(lab-1): добавлены тесты приложения
+*   0c74cf7 (main) merge(lab-1): слияние feature/students в main
+|\
+| * a53f0b1 feat(lab-1): студенты
+* |   a8e382a merge(lab-1): слияние feature/courses в main
+|\ \
+| |/
+|/|
+| * 5360e9b feat(lab-1): курсы
+|/
+*   357e917 merge(lab-1): слияние feature/base в main
+|\
+| * 968882b feat(lab-1): аутентификация
+| * 797721d feat(lab-1): основа приложения
+|/
+* d82a5fb chore(lab-1): инициализация репозитория и .gitignore
+* a1239be Первый коммит
 ```
 
-Уже что-то делали в проекте? В таком случае инициализируйте гит-репозиторий в корне проекта и добавьте текущий репозиторий как удалённый репозиторий:
+(коммит с обновлением README и `docs/security-findings.md` добавлен поверх этой истории)
 
-```
-cd existing_folder
-git init
-git remote add origin https://gitflic.mtuci.ru/project/k-yu-yuzhakov-edu-mtuci-ru/practices.git
-git clone
-**добавьте новые файлы**
-git add .
-git commit -m "Новый коммит"
-git push -u origin master
-```
-***
+### SHA обязательных коммитов
 
+| Коммит            | SHA                                        | Назначение                                                    |
+| ----------------- | ------------------------------------------ | ------------------------------------------------------------- |
+| Инициализация     | `d82a5fbee663aa3fcc37ed7923f00b706ce99018` | `.gitignore`                                                  |
+| Основа приложения | `797721d27407f214221d9dd4413f9279a37771d2` | Maven Wrapper, `pom.xml`, каркас                              |
+| Аутентификация    | `968882bf1246e12b44f95134cae15cbccd610b43` | `AuthController`, `UserService`, `User`, `login.html`         |
+| Курсы             | `5360e9bdb3cdd8fa86614c58052ff6174739768e` | `CourseController`, `CourseService`, `Course`, `courses.html` |
+| Студенты          | `a53f0b1facdecb323434fe7835fe33976114d690` | `StudentController`, `Student`, `students.html`               |
+| Тесты             | `7c03fdede5f73dd340ab5927e30123697bb0276e` | `CourseManagementApplicationTests`                            |
+| CI                | `84b5dae30e0599d175cca6a08f96b7d83d2b649a` | `gitflic-ci.yaml`                                             |
 
-# Что должен содержать README файл
+Слияния: `357e917` (feature/base), `a8e382a` (feature/courses), `0c74cf7` (feature/students).
 
+## Запросы на слияние и контрольные запуски
 
-Прежде всего, стоит понимать, что `README.md` — это краткая документация. Это первое, что видит человек, который открывает репозиторий. Поэтому здесь важно дать достаточно информации о проекте и рассказать, что он из себя представляет.
-Ключевая информация, которую должен содержать README файл:
+- MR !1 (тесты, ожидает одобрения преподавателя): `feature/tests → main` —
+  https://gitflic.mtuci.ru/project/k-yu-yuzhakov-edu-mtuci-ru/practices/-/merge-request/1
+- MR !2 (лабораторная работа 01): `practice/01-build → main` —
+  https://gitflic.mtuci.ru/project/k-yu-yuzhakov-edu-mtuci-ru/practices/-/merge-request/2
 
-## Название и описание
-Название проекта должно быть простым и понятным (чаще всего это одно слово).
-Описание должно описывать основные функции проекта, включая его особенности и назначение. 
-Если у вашего проекта есть альтернативные проекты, то в описании можно перечислить ключевые отличия, которые выделяют ваш проект на фоне всех остальных.
+| Шаг | Подтверждение                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1–3 | Проект `k-yu-yuzhakov-edu-mtuci-ru/practices` (приватный), SSH-origin, автор коммитов `k-yu-yuzhakov-edu-mtuci-ru`; локально `mvn clean verify` успешно, JAR запускается по инструкции выше                                                                                                                                                                                                                                                |
+| 4   | Конвейер 33 (push, `05d976e`): https://gitflic.mtuci.ru/project/k-yu-yuzhakov-edu-mtuci-ru/practices/ci-cd/pipeline/33                                                                                                                                                                                                                                                                                                                     |
+| 5   | Артефакты задачи 44 (из конвейера 33): JAR, surefire-отчёт (1 тест, 0 ошибок), `commit-sha.txt` = `05d976ee5697c5afd8877882e15c310d14e136c9`, `jar-sha256.txt`                                                                                                                                                                                                                                                                             |
+| 6   | Автозапуск по событиям: конвейер 33 (`PUSH`) и 34 (`MERGE_REQUEST_EVENT`) для `05d976e`; правила `main`: запрет прямого push/force push/удаления, слияние только через MR, требуется одобрение                                                                                                                                                                                                                                             |
+| 7   | Падающий тест: коммит `bc9063ae2688deab50eb92f227fdf3cbae903543`, конвейер 30 `FAILED` (https://gitflic.mtuci.ru/project/k-yu-yuzhakov-edu-mtuci-ru/practices/ci-cd/pipeline/30), артефакт задачи 41 содержит surefire-отчёт `failures="1"`; восстановление `05d976e`, конвейеры 33/34 успешны; сборка без кэша — конвейер 35 (`NO_CACHE=1`, API): https://gitflic.mtuci.ru/project/k-yu-yuzhakov-edu-mtuci-ru/practices/ci-cd/pipeline/35 |
+| 8   | README и `docs/security-findings.md` в этом репозитории                                                                                                                                                                                                                                                                                                                                                                                    |
 
-## Установка и настройка
-Также в `README` файле рекомендуется перечислить необходимые инструкции для установки, 
-будь то использование пакетных менеджеров (например, `Homebrew` на MacOS или `apt` на Linux), 
-зависимости, которые могут понадобиться в ходе использования, а также шаги по их настройке.
+## Безопасность
 
-## Совместная разработка
-Можно добавить информацию о том, как принять участие в разработке вашего проекта, как стать непосредственным участником, правила оформления pull-requests и т.д.
-
-## Контакты
-Ссылки на внешние ресурсы, такие как документация, блог, страница проекта в социальных сетях, сообщество проекта и т.д.
-
-## Статус проекта
-В данном разделе рекомендуется указывать, на какой стадии находится проект, активно разрабатывается или находится в стадии застоя.
-Если же проект готов и во всю используется, можно указывать актуальную версию, а также последние изменения, которые были сделаны с момента предыдущего релиза.
-
-***
-
-# Полезные ссылки
-
-***
-
-## Работа с проектом
-
-- [ ] [Как создать проект](https://docs.gitflic.ru/project/project_create)
-- [ ] [Как импортировать проект](https://docs.gitflic.ru/project/import_base)
-- [ ] [Запросы на слияние](https://docs.gitflic.ru/project/merge_request)
-- [ ] [Зеркалирование проекта](https://docs.gitflic.ru/project/mirror)
-- [ ] [Импортировать проект с GitLab](https://docs.gitflic.ru/project/import)
-
-## Команды
-- [ ] [Создание команды](https://docs.gitflic.ru/team/create)
-- [ ] [Обзор команды](https://docs.gitflic.ru/team/view)
-- [ ] [Настройка команды](https://docs.gitflic.ru/team/settings)
-
-## Реестр пакетов
-- [ ] [Реестр пакетов](https://docs.gitflic.ru/registry/package)
-- [ ] [PyPi](https://docs.gitflic.ru/registry/pypi_registry)
-- [ ] [Generic](https://docs.gitflic.ru/registry/generic_registry)
-- [ ] [Maven](https://docs.gitflic.ru/registry/maven_registry)
-- [ ] [Docker](https://docs.gitflic.ru/registry/docker)
-
-## Компании
-- [ ] [Создание компании](https://docs.gitflic.ru/company/create)
-- [ ] [Обзор компании](https://docs.gitflic.ru/company/view)
-- [ ] [Тарифы и оплата](https://docs.gitflic.ru/company/price)
-- [ ] [Запуск агента компании](https://docs.gitflic.ru/company/saas_runner_setup)
-
-## CI/CD
-- [ ] [Что такое GitFlic CI/CD](https://docs.gitflic.ru/cicd/introduction)
-- [ ] [Задача (Job)](https://docs.gitflic.ru/cicd/job)
-- [ ] [Конвейер (pipeline)](https://docs.gitflic.ru/cicd/pipeline)
-- [ ] [Агенты](https://docs.gitflic.ru/cicd/agent)
-- [ ] [Справочник для .yaml файла](https://docs.gitflic.ru/cicd/gitflic-ci-yaml)
-
-## API
-- [ ] [Введение в GitFlic API](https://docs.gitflic.ru/api/intro)
-- [ ] [Методы для администратора](https://docs.gitflic.ru/api/admin)
-- [ ] [Получение access токена](https://docs.gitflic.ru/api/access-token)
-
-
-## Панель администратора
-- [ ] [Панель администратора](https://docs.gitflic.ru/admin_panel/intro)
-- [ ] [Панель управления](https://docs.gitflic.ru/admin_panel/dashboard)
-- [ ] [Настройка LDAP](https://docs.gitflic.ru/admin_panel/ldap)
-- [ ] [Ключевые настройки](https://docs.gitflic.ru/admin_panel/settings)
-
-## Общая информация
-- [ ] [Глоссарий](https://docs.gitflic.ru/common/gloss)
-- [ ] [Права доступа ролей](https://docs.gitflic.ru/common/manage_roles)
-- [ ] [Вебхуки](https://docs.gitflic.ru/common/webhook)
+Выявленные при анализе приложения проблемы и рекомендации: `docs/security-findings.md`.
+Секреты, токены и значения переменных окружения в репозитории не хранятся.
