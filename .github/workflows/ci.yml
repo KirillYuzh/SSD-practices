@@ -95,7 +95,8 @@ jobs:
 
   sast:
     name: Semgrep SAST
-    needs: [build]
+    needs: [secrets, build]
+    if: ${{ always() && needs.secrets.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
