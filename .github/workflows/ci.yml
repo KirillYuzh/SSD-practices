@@ -333,7 +333,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: lab4-scan-reports
-          path: reports/
+          path: |
+            reports/trivy-config.json
+            reports/trivy-image.json
+            reports/trivy-meta.txt
+            reports/trivy-version.txt
           if-no-files-found: warn
 
   publish:
