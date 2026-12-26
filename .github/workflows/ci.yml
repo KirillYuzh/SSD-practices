@@ -1,0 +1,134 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      no_cache:
+        description: "Run without Maven repository cache"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  secrets:
+    name: Gitleaks secrets scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Gitleaks 8.30.1
+        run: |
+          curl -fsSL -o /tmp/gitleaks.tar.gz \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          sudo install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+
+      - name: Scan working tree and history
+        run: |
+          mkdir -p reports
+          rc=0
+          gitleaks dir --config .gitleaks.toml --redact --report-format json --report-path reports/gitleaks-dir.json . 2> reports/gitleaks-dir.log || rc=1
+          gitleaks git --config .gitleaks.toml --redact --report-format json --report-path reports/gitleaks-history.json --log-opts=HEAD . 2> reports/gitleaks-history.log || rc=1
+          printf 'commit=%s\ntool=gitleaks 8.30.1\n' "${GITHUB_SHA}" > reports/gitleaks-meta.txt
+          cat reports/gitleaks-meta.txt
+          exit $rc
+
+      - name: Upload secrets reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lab2-secrets-reports
+          path: reports/
+          if-no-files-found: warn
+
+  build:
+    name: Maven build and tests
+    needs: [secrets]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache Maven repository
+        if: ${{ inputs.no_cache != true }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            ${{ runner.os }}-maven-
+
+      - name: Build, test and package
+        run: |
+          chmod +x mvnw
+          ./mvnw -B clean verify
+          echo "${GITHUB_SHA}" > target/commit-sha.txt
+          sha256sum target/course-management-*.jar > target/jar-sha256.txt
+          cat target/commit-sha.txt target/jar-sha256.txt
+
+      - name: Upload build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lab2-build-artifacts
+          path: |
+            target/course-management-*.jar
+            target/surefire-reports/
+            target/commit-sha.txt
+            target/jar-sha256.txt
+          if-no-files-found: warn
+
+  sast:
+    name: Semgrep SAST
+    needs: [secrets, build]
+    if: ${{ always() && needs.secrets.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run Semgrep 1.190.0
+        run: |
+          mkdir -p reports
+          rc=0
+          docker run --rm \
+            -v "${PWD}:/src" -w /src \
+            semgrep/semgrep:1.190.0 \
+            semgrep scan --no-rewrite-rule-ids \
+              --config .semgrep/java.yml \
+              --config .semgrep/project.yml \
+              --json --metrics=off \
+              --output reports/semgrep.json src 2> reports/semgrep.log || rc=$?
+          printf 'commit=%s\ntool=semgrep 1.190.0\nsemgrep_exit=%s\n' "${GITHUB_SHA}" "$rc" > reports/sast-meta.txt
+          if [ "$rc" -ne 0 ]; then
+            echo "SAST technical failure (exit $rc)"
+            exit 1
+          fi
+          if [ ! -s reports/semgrep.json ]; then
+            echo "SAST report missing"
+            exit 1
+          fi
+          python3 -c "import json,sys; d=json.load(open('reports/semgrep.json')); errs=d.get('errors') or []; blocking=[r for r in d.get('results',[]) if r.get('extra',{}).get('severity')=='ERROR']; print('SAST errors:', len(errs), 'blocking:', len(blocking)); sys.exit(1 if errs or blocking else 0)"
+
+      - name: Upload SAST reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lab2-sast-reports
+          path: reports/
+          if-no-files-found: warn
